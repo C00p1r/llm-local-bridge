@@ -152,6 +152,17 @@ _BUILTIN_TOOLS: dict[str, dict[str, Any]] = {
         ],
         "description": "ai-slop FFmpeg scene splitter & Gemini Flash scorer (workspace/ai-slop/split_and_score.py, default timeout 300s)",
     },
+    "bench-proxy-res": {
+        "aliases": ["bench-proxy-res", "bench_proxy_res", "bench_proxy_res.py"],
+        "env_var": "HOST_TOOL_BENCH_PROXY_RES",
+        "script": True,
+        "default_timeout": 300,
+        "candidates": [
+            str(Path(config.WORKSPACE_DIR) / "ai-slop" / "bench_proxy_res.py"),
+            str(Path(config.current_dir) / "workspace" / "ai-slop" / "bench_proxy_res.py"),
+        ],
+        "description": "ai-slop proxy resolution benchmark script (workspace/ai-slop/bench_proxy_res.py, default timeout 300s)",
+    },
 }
 
 

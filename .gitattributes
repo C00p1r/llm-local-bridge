@@ -6,6 +6,3 @@
 
 # Dockerfile：CRLF 會破壞 RUN 行接續的反斜線
 Dockerfile text eol=lf
-
-# Windows 批次檔：LF 與 UTF-8 偏移會導致 cmd.exe 指令截斷與亂碼
-*.bat text eol=crlf
