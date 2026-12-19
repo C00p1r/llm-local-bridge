@@ -7,6 +7,7 @@ SUPPORTED_TOOLS = [
     "list_jobs",
     "file_read",
     "file_read",
+    "read_image",
     "file_write",
     "file_replace",
     "patch_and_test",
@@ -29,7 +30,9 @@ SUPPORTED_TOOLS = [
     "find_definition",
     "find_references",
     "capture_memory",
-    "list_tool"
+    "list_tool",
+    "list_host_tools",
+    "run_host_tool"
 ]
 
 TOOL_HANDLERS = {}
@@ -133,6 +136,15 @@ TOOL_CATALOG = {
                 "path": {"type": "str", "required": True, "description": "檔案相對路徑"},
                 "start_line": {"type": "int", "required": False, "description": "起始行號 (從 1 開始)"},
                 "end_line": {"type": "int", "required": False, "description": "結束行號"}
+            }
+        },
+        {
+            "name": "read_image",
+            "description": "檢視工作區內的本地圖片（支援 .png、.jpg、.jpeg、.webp、.gif、.bmp、.tif、.tiff），直接以 MCP ImageContent 多模態影像回傳給 Gemini Web。過大圖片會自動等比例縮放與壓縮。",
+            "parameters": {
+                "path": {"type": "str", "required": True, "description": "圖片相對路徑（相對於目前工作區專案）"},
+                "max_dimension": {"type": "int", "required": False, "default": 1600, "description": "長邊最大像素（超過時等比例縮小，0 代表保留原尺寸）"},
+                "quality": {"type": "int", "required": False, "default": 85, "description": "壓縮轉檔品質（1-95，僅在需要重新編碼 JPEG 時套用）"}
             }
         },
         {
@@ -343,6 +355,23 @@ TOOL_CATALOG = {
             "name": "get_workspace_state",
             "description": "查詢當前釘選的工作專案、絕對路徑與 Git 版控即時狀態",
             "parameters": {}
+        }
+    ],
+    "host": [
+        {
+            "name": "list_host_tools",
+            "description": "列出可直接於 Windows 主機執行的白名單 CLI 工具（如 gflow、youtube-uploader、ffmpeg、ffprobe、qa-vision）及其安裝路徑與可用狀態。",
+            "parameters": {}
+        },
+        {
+            "name": "run_host_tool",
+            "description": "直接於 Windows 主機（非 Docker Linux 沙盒）執行白名單內的 CLI 工具，支援 gflow、youtube-uploader、ffmpeg、ffprobe、qa-vision（ai-slop/qa_vision.py）。以 shell=False 傳遞參數陣列，並鎖定工作目錄於當前 workspace。呼叫上述工具時必須優先使用此工具，而非 execute_command。",
+            "parameters": {
+                "tool": {"type": "str", "required": True, "description": "主機白名單工具名稱（如 gflow、youtube-uploader、ffmpeg、ffprobe、qa-vision）"},
+                "args": {"type": "list[str]", "required": False, "default": [], "description": "傳遞給執行檔的參數陣列（例如 [\"-i\", \"input.mp4\", \"output.mp4\"] 或 [\"ai-slop/clips/A2_v2/shot4_v2_timeline.jpg\", \"--action\", \"...\"]）"},
+                "cwd": {"type": "str", "required": False, "default": "", "description": "相對目前 workspace 專案的子目錄（留空為當前專案根目錄）"},
+                "timeout": {"type": "int", "required": False, "default": 180, "description": "逾時秒數（預設 180，上限 3600）"}
+            }
         }
     ]
 }

@@ -1,3 +1,4 @@
+import re
 from typing import Dict, Any
 from tools import register_tool, TOOL_CATALOG, SUPPORTED_TOOLS
 import sandbox
@@ -5,6 +6,15 @@ import file_manager
 import executor
 import memory_manager
 import job_manager
+
+_HOST_TOOL_REDIRECT_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:python(?:3)?\s+)?(?:[\"']?[^\s;&|\"']*[\\/])?(gflow(?:-cli)?|flow|youtube-uploader|youtube-upload|ytu|ffmpeg|ffprobe|qa[-_]vision)(?:\.exe|\.py)?(?=\s|$|[;&|])",
+    re.IGNORECASE,
+)
+
+def _detect_host_tool_in_command(cmd: str) -> str:
+    match = _HOST_TOOL_REDIRECT_RE.search(cmd)
+    return match.group(1).lower() if match else ""
 
 def register_core_handlers():
     @register_tool("execute_command")
@@ -14,6 +24,18 @@ def register_core_handlers():
             return {
                 "status": "error",
                 "output": "[Bridge 格式防護] 禁止透過 execute_command 執行 git 指令。請改用專屬的 git 工具 (如 git_status, git_diff, git_log, git_blame, git_branch, git_clean, git_pull, git_push, git_clone) 以確保工作區安全性。",
+                "exit_code": -1
+            }
+        host_tool_hit = _detect_host_tool_in_command(cmd)
+        if host_tool_hit:
+            return {
+                "status": "error",
+                "output": (
+                    f"[Bridge 主機工具導向] '{host_tool_hit}' 是 Windows 主機工具，不存在於斷網的 Docker Linux 沙盒中。"
+                    f"請改用 run_host_tool(tool='{host_tool_hit}', args=[...]) 直接於 Windows 主機執行"
+                    f"（或先呼叫 list_host_tools 查看可用工具）。"
+                    f"若你目前看不到 list_host_tools / run_host_tool，代表用戶端快取了舊版 31 工具清單，請在 Gemini Web 重新連結或重新整理 MCP Connector 並開新對話以載入最新 33 個工具。"
+                ),
                 "exit_code": -1
             }
         timeout = params.get("timeout", 30)
@@ -55,6 +77,17 @@ def register_core_handlers():
         start_line = params.get("start_line")
         end_line = params.get("end_line")
         return file_manager.read_workspace_file(path, start_line=start_line, end_line=end_line)
+
+    @register_tool("read_image")
+    async def _handle_read_image(params: Dict[str, Any]):
+        path = params.get("path", "")
+        max_dimension = params.get("max_dimension", 1600)
+        quality = params.get("quality", 85)
+        return file_manager.read_workspace_image(
+            path,
+            max_dimension=max_dimension,
+            quality=quality,
+        )
 
     @register_tool("set_active_project")
     async def _handle_set_active_project(params: Dict[str, Any]):
