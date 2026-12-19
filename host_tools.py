@@ -119,6 +119,39 @@ _BUILTIN_TOOLS: dict[str, dict[str, Any]] = {
         ],
         "description": "Gemini Flash visual QA script (workspace/ai-slop/qa_vision.py; reads ai-slop/.env, default timeout 180s)",
     },
+    "yt-dlp": {
+        "aliases": ["yt-dlp", "yt-dlp.exe", "yt_dlp"],
+        "env_var": "HOST_TOOL_YT_DLP",
+        "default_timeout": 180,
+        "candidates": [
+            "yt-dlp",
+            "yt-dlp.exe",
+            str(Path.home() / ".local" / "bin" / "yt-dlp.exe"),
+        ],
+        "description": "yt-dlp media downloader CLI on Windows host",
+    },
+    "ingest-sources": {
+        "aliases": ["ingest-sources", "ingest_sources", "ingest_sources.py"],
+        "env_var": "HOST_TOOL_INGEST_SOURCES",
+        "script": True,
+        "default_timeout": 300,
+        "candidates": [
+            str(Path(config.WORKSPACE_DIR) / "ai-slop" / "ingest_sources.py"),
+            str(Path(config.current_dir) / "workspace" / "ai-slop" / "ingest_sources.py"),
+        ],
+        "description": "ai-slop Shorts/TikTok asset ingest script (workspace/ai-slop/ingest_sources.py, default timeout 300s)",
+    },
+    "split-and-score": {
+        "aliases": ["split-and-score", "split_and_score", "split_and_score.py"],
+        "env_var": "HOST_TOOL_SPLIT_AND_SCORE",
+        "script": True,
+        "default_timeout": 300,
+        "candidates": [
+            str(Path(config.WORKSPACE_DIR) / "ai-slop" / "split_and_score.py"),
+            str(Path(config.current_dir) / "workspace" / "ai-slop" / "split_and_score.py"),
+        ],
+        "description": "ai-slop FFmpeg scene splitter & Gemini Flash scorer (workspace/ai-slop/split_and_score.py, default timeout 300s)",
+    },
 }
 
 
