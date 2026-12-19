@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+pushd "%~dp0." >nul 2>&1
 
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" (
@@ -8,8 +8,12 @@ if not exist "%PY%" (
 )
 
 "%PY%" "%~dp0mcp_launcher.py" %*
-if errorlevel 1 (
+set "EXITCODE=%ERRORLEVEL%"
+popd >nul 2>&1
+
+if not "%EXITCODE%"=="0" (
     echo.
-    echo [start_mcp] 啟動失敗，請查看上方錯誤訊息。
+    echo [start_mcp] Failed with exit code %EXITCODE%. See output above.
     pause
 )
+exit /b %EXITCODE%
