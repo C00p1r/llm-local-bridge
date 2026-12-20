@@ -186,6 +186,17 @@ _BUILTIN_TOOLS: dict[str, dict[str, Any]] = {
         ],
         "description": "ai-slop proxy resolution benchmark script (workspace/ai-slop/bench_proxy_res.py, default timeout 300s)",
     },
+    "stitch-ranking": {
+        "aliases": ["stitch-ranking", "stitch_ranking", "stitch_ranking.py"],
+        "env_var": "HOST_TOOL_STITCH_RANKING",
+        "script": True,
+        "default_timeout": 300,
+        "candidates": [
+            str(Path(config.WORKSPACE_DIR) / "ai-slop" / "stitch_ranking.py"),
+            str(Path(config.current_dir) / "workspace" / "ai-slop" / "stitch_ranking.py"),
+        ],
+        "description": "ai-slop 1080x1920 Ranking Short stitcher (workspace/ai-slop/stitch_ranking.py, default timeout 300s)",
+    },
 }
 
 
