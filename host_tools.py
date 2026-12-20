@@ -84,6 +84,21 @@ _BUILTIN_TOOLS: dict[str, dict[str, Any]] = {
             "youtube-upload",
             "ytu",
             str(
+                Path(config.WORKSPACE_DIR)
+                / "youtube-uploader"
+                / ".venv"
+                / "Scripts"
+                / "youtube-uploader.exe"
+            ),
+            str(
+                Path(config.current_dir)
+                / "workspace"
+                / "youtube-uploader"
+                / ".venv"
+                / "Scripts"
+                / "youtube-uploader.exe"
+            ),
+            str(
                 Path(r"C:\Codes\Python\youtube-uploader\.venv\Scripts\youtube-uploader.exe")
             ),
             str(
