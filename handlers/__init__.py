@@ -1,3 +1,4 @@
+from handlers.colab_handlers import register_colab_handlers
 from handlers.core_handlers import register_core_handlers
 from handlers.git_handlers import register_git_handlers
 from handlers.host_handlers import register_host_handlers
@@ -9,3 +10,4 @@ def register_all_handlers():
     register_git_handlers()
     register_host_handlers()
     register_search_handlers()
+    register_colab_handlers()

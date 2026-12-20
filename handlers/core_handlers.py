@@ -185,6 +185,9 @@ def register_core_handlers():
         if job_id.startswith("host_"):
             import host_tools
             return host_tools.poll_host_job(job_id)
+        if job_id.startswith("colab_"):
+            import colab_bridge
+            return colab_bridge.poll_colab_job(job_id)
         return job_manager.poll_job(job_id)
 
     @register_tool("kill_job")
@@ -193,22 +196,38 @@ def register_core_handlers():
         if job_id.startswith("host_"):
             import host_tools
             return host_tools.stop_host_job(job_id)
+        if job_id.startswith("colab_"):
+            import asyncio
+            import colab_bridge
+            return await asyncio.to_thread(colab_bridge.stop_colab_job, job_id)
         return job_manager.stop_async_job(job_id)
 
     @register_tool("list_jobs")
     async def _handle_list_jobs(params: Dict[str, Any]):
+        import colab_bridge
         import host_tools
         limit = int(params.get("limit", 10))
         res = job_manager.list_async_jobs(limit=limit)
         host_jobs = host_tools.list_host_jobs(limit=limit)
-        if host_jobs:
-            lines = [str(res.get("output", "")), f"\nWindows 主機背景任務 ({len(host_jobs)} 項):"]
-            for s in host_jobs:
-                lines.append(
-                    f"- [{s['status']}] ID: {s['job_id']} | 工具: {s['host_tool']} | 名稱: {s['job_name']} | 耗時: {s['elapsed_time']} | 啟動時間: {s['started_at']}"
-                )
+        colab_jobs = colab_bridge.list_colab_jobs(limit=limit)
+        if host_jobs or colab_jobs:
             res = dict(res)
-            res["host_jobs"] = host_jobs
-            res["total_jobs"] = int(res.get("total_jobs", 0)) + len(host_jobs)
+            lines = [str(res.get("output", ""))]
+            if host_jobs:
+                lines.append(f"\nWindows 主機背景任務 ({len(host_jobs)} 項):")
+                for s in host_jobs:
+                    lines.append(
+                        f"- [{s['status']}] ID: {s['job_id']} | 工具: {s['host_tool']} | 名稱: {s['job_name']} | 耗時: {s['elapsed_time']} | 啟動時間: {s['started_at']}"
+                    )
+                res["host_jobs"] = host_jobs
+                res["total_jobs"] = int(res.get("total_jobs", 0)) + len(host_jobs)
+            if colab_jobs:
+                lines.append(f"\nGoogle Colab 背景任務 ({len(colab_jobs)} 項):")
+                for s in colab_jobs:
+                    lines.append(
+                        f"- [{s['status']}] ID: {s['job_id']} | 工具: {s['colab_tool']} | 名稱: {s['job_name']} | 耗時: {s['elapsed_time']} | 啟動時間: {s['started_at']}"
+                    )
+                res["colab_jobs"] = colab_jobs
+                res["total_jobs"] = int(res.get("total_jobs", 0)) + len(colab_jobs)
             res["output"] = "\n".join(lines).strip()
         return res

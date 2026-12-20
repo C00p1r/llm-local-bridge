@@ -42,6 +42,11 @@ MAX_HOST_TIMEOUT_SEC = 3600
 _HOST_JOBS: dict[str, dict[str, Any]] = {}
 _HOST_JOBS_LOCK = threading.Lock()
 _HOST_LOG_DIR = Path(config.current_dir) / ".bridge_host_logs"
+_HOST_STATE_FILE = _HOST_LOG_DIR / "jobs_state.json"
+_HOST_STATE_LOADED = False
+_MAX_PERSISTED_HOST_JOBS = 50
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
 
 # Env vars stripped before spawning host CLI tools (least privilege)
 _REDACTED_ENV_VARS = {
@@ -559,6 +564,295 @@ def _tail_redacted_log(log_path: Path, n_lines: int = 30, extra_env_file: Option
         return f"[讀取記錄失敗: {e}]"
 
 
+def _get_pid_create_filetime(pid: int) -> Optional[int]:
+    """Return Windows FILETIME creation timestamp for a running PID, or None if exited."""
+    if not pid or pid <= 0:
+        return None
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            exit_code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != _STILL_ACTIVE:
+                return None
+            ct = wintypes.FILETIME()
+            et = wintypes.FILETIME()
+            kt = wintypes.FILETIME()
+            ut = wintypes.FILETIME()
+            if not k32.GetProcessTimes(
+                handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
+            ):
+                return None
+            return (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _is_pid_alive(pid: int, expected_create_ft: Optional[int] = None) -> bool:
+    """Check whether `pid` is still running and (on Windows) matches its original creation time."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        cur_ft = _get_pid_create_filetime(pid)
+        if cur_ft is None:
+            return False
+        if expected_create_ft is not None and cur_ft != expected_create_ft:
+            return False
+        return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _save_host_jobs_state_locked() -> None:
+    """Persist host job metadata atomically so jobs survive mcp_server restarts."""
+    try:
+        _HOST_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        items = sorted(
+            _HOST_JOBS.values(),
+            key=lambda j: float(j.get("start_timestamp") or 0.0),
+        )[-_MAX_PERSISTED_HOST_JOBS:]
+        serializable: dict[str, dict[str, Any]] = {}
+        for j in items:
+            jid = str(j.get("job_id") or "")
+            if not jid:
+                continue
+            extra_env = j.get("extra_env_file")
+            serializable[jid] = {
+                "job_id": jid,
+                "job_name": j.get("job_name", jid),
+                "host_tool": j.get("host_tool", ""),
+                "pid": j.get("pid"),
+                "proc_create_ft": j.get("proc_create_ft"),
+                "status": j.get("status", "UNKNOWN"),
+                "exit_code": j.get("exit_code"),
+                "log_file": j.get("log_file", ""),
+                "extra_env_file": str(extra_env) if extra_env else None,
+                "started_at": j.get("started_at"),
+                "start_timestamp": j.get("start_timestamp"),
+                "elapsed_seconds": j.get("elapsed_seconds", 0.0),
+                "timeout": j.get("timeout"),
+                "reattached": bool(j.get("reattached", False)),
+                "completed_at": j.get("completed_at"),
+                "summary_log": j.get("summary_log", ""),
+            }
+        payload = {"version": 1, "jobs": serializable}
+        tmp_path = _HOST_STATE_FILE.with_name(
+            f".{_HOST_STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, _HOST_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _finalize_job_and_notify(
+    job_id: str,
+    *,
+    final_status: str,
+    returncode: Optional[int],
+    elapsed: float,
+    log_path: Path,
+    extra_env_file: Optional[Path],
+    note: str = "",
+) -> None:
+    if note:
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"\n{note}\n")
+        except Exception:
+            pass
+    if log_path.exists():
+        try:
+            raw = log_path.read_text(encoding="utf-8", errors="replace")
+            clean = _redact_secrets(raw, extra_env_file=extra_env_file)
+            if clean != raw:
+                log_path.write_text(clean, encoding="utf-8")
+        except Exception:
+            pass
+
+    summary = _tail_redacted_log(log_path, n_lines=25, extra_env_file=extra_env_file)
+    notify_payload: Optional[dict[str, Any]] = None
+    with _HOST_JOBS_LOCK:
+        job = _HOST_JOBS.get(job_id)
+        if job:
+            if job.get("status") == "KILLED":
+                final_status = "KILLED"
+                if returncode is None:
+                    returncode = 137
+            job["status"] = final_status
+            job["exit_code"] = returncode
+            job["elapsed_seconds"] = elapsed
+            job["summary_log"] = summary
+            job["completed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            _save_host_jobs_state_locked()
+            notify_payload = {
+                "source": "host",
+                "job_id": job_id,
+                "job_name": job.get("job_name", job_id),
+                "tool": job.get("host_tool", ""),
+                "status": job["status"],
+                "exit_code": returncode,
+                "elapsed_seconds": elapsed,
+                "summary_log": summary,
+            }
+    if notify_payload is not None:
+        try:
+            import notifier
+            notifier.emit_job_event(**notify_payload)
+        except Exception:
+            pass
+
+
+def _infer_detached_status(log_path: Path, extra_env_file: Optional[Path]) -> str:
+    tail = _tail_redacted_log(log_path, n_lines=20, extra_env_file=extra_env_file)
+    if "Traceback (most recent call last):" in tail or "[Host Async Error]" in tail:
+        return "FAILED"
+    return "COMPLETED"
+
+
+def _host_job_reattached_supervisor(
+    job_id: str,
+    pid: int,
+    expected_create_ft: Optional[int],
+    log_path: Path,
+    start_ts: float,
+    timeout: int,
+    extra_env_file: Optional[Path],
+) -> None:
+    timed_out = False
+    killed = False
+    while _is_pid_alive(pid, expected_create_ft):
+        elapsed = time.time() - start_ts
+        with _HOST_JOBS_LOCK:
+            job = _HOST_JOBS.get(job_id)
+            if job and job.get("status") == "KILLED":
+                killed = True
+                break
+            if job:
+                job["elapsed_seconds"] = round(elapsed, 1)
+        if timeout and elapsed > timeout:
+            timed_out = True
+            _kill_process_tree(pid)
+            break
+        time.sleep(1.0)
+
+    elapsed = round(time.time() - start_ts, 2)
+    if killed:
+        _finalize_job_and_notify(
+            job_id,
+            final_status="KILLED",
+            returncode=137,
+            elapsed=elapsed,
+            log_path=log_path,
+            extra_env_file=extra_env_file,
+            note=f"[Host Async] 任務已依指令終止 (Killed)。耗時: {elapsed}s",
+        )
+    elif timed_out:
+        _finalize_job_and_notify(
+            job_id,
+            final_status="TIMEOUT",
+            returncode=124,
+            elapsed=elapsed,
+            log_path=log_path,
+            extra_env_file=extra_env_file,
+            note=f"[Host Async] 任務執行逾時 ({timeout}s)，已終止行程樹。",
+        )
+    else:
+        inferred = _infer_detached_status(log_path, extra_env_file)
+        _finalize_job_and_notify(
+            job_id,
+            final_status=inferred,
+            returncode=None,
+            elapsed=elapsed,
+            log_path=log_path,
+            extra_env_file=extra_env_file,
+            note=f"[Host Async] 已偵測重啟後接管的背景任務 PID {pid} 結束 (推斷狀態: {inferred}，總耗時: {elapsed}s)。",
+        )
+
+
+def _ensure_state_loaded() -> None:
+    """Restore persisted host jobs and re-attach supervisors to any still-running PIDs."""
+    global _HOST_STATE_LOADED
+    to_reattach: list[tuple[str, int, Optional[int], Path, float, int, Optional[Path]]] = []
+    dirty_after_load = False
+    with _HOST_JOBS_LOCK:
+        if _HOST_STATE_LOADED:
+            return
+        _HOST_STATE_LOADED = True
+        if not _HOST_STATE_FILE.is_file():
+            return
+        try:
+            raw = json.loads(_HOST_STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        jobs_dict = raw.get("jobs") if isinstance(raw, dict) else None
+        if not isinstance(jobs_dict, dict):
+            return
+        for jid, rec in jobs_dict.items():
+            if not isinstance(rec, dict) or jid in _HOST_JOBS:
+                continue
+            extra_env_str = rec.get("extra_env_file")
+            extra_env_path = Path(extra_env_str) if extra_env_str else None
+            log_path = Path(str(rec.get("log_file") or (_HOST_LOG_DIR / f"{jid}.log")))
+            start_ts = float(rec.get("start_timestamp") or time.time())
+            timeout = int(rec.get("timeout") or DEFAULT_ASYNC_HOST_TIMEOUT_SEC)
+            pid = rec.get("pid")
+            create_ft = rec.get("proc_create_ft")
+            entry = {
+                "job_id": jid,
+                "job_name": rec.get("job_name", jid),
+                "host_tool": rec.get("host_tool", ""),
+                "pid": pid,
+                "proc": None,
+                "proc_create_ft": create_ft,
+                "status": rec.get("status", "UNKNOWN"),
+                "exit_code": rec.get("exit_code"),
+                "log_file": str(log_path),
+                "extra_env_file": extra_env_path,
+                "started_at": rec.get("started_at"),
+                "start_timestamp": start_ts,
+                "elapsed_seconds": float(rec.get("elapsed_seconds") or 0.0),
+                "timeout": timeout,
+                "reattached": bool(rec.get("reattached", False)),
+                "completed_at": rec.get("completed_at"),
+                "summary_log": rec.get("summary_log", ""),
+            }
+            if entry["status"] == "RUNNING" and isinstance(pid, int):
+                if _is_pid_alive(pid, create_ft):
+                    entry["reattached"] = True
+                    to_reattach.append((jid, pid, create_ft, log_path, start_ts, timeout, extra_env_path))
+                else:
+                    entry["status"] = "EXITED_AFTER_RESTART"
+                    entry["completed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    entry["summary_log"] = _tail_redacted_log(log_path, n_lines=25, extra_env_file=extra_env_path)
+                    dirty_after_load = True
+            _HOST_JOBS[jid] = entry
+        if dirty_after_load or to_reattach:
+            _save_host_jobs_state_locked()
+
+    for args in to_reattach:
+        jid = args[0]
+        t = threading.Thread(
+            target=_host_job_reattached_supervisor,
+            args=args,
+            name=f"host-reattach-{jid}",
+            daemon=True,
+        )
+        t.start()
+
+
 def _host_job_supervisor(
     job_id: str,
     proc: subprocess.Popen,
@@ -606,39 +900,24 @@ def _host_job_supervisor(
             pass
     finally:
         elapsed = round(time.time() - start_ts, 2)
-        if timed_out or killed:
-            try:
-                with open(log_path, "a", encoding="utf-8") as f:
-                    if timed_out:
-                        f.write(f"\n[Host Async] 任務執行逾時 ({timeout}s)，已終止行程樹。\n")
-                    elif killed:
-                        f.write(f"\n[Host Async] 任務已依指令終止 (Killed)。耗時: {elapsed}s\n")
-            except Exception:
-                pass
-        # Redact secret values persisted in log file on completion
-        if log_path.exists():
-            try:
-                raw = log_path.read_text(encoding="utf-8", errors="replace")
-                clean = _redact_secrets(raw, extra_env_file=extra_env_file)
-                if clean != raw:
-                    log_path.write_text(clean, encoding="utf-8")
-            except Exception:
-                pass
-
-        summary = _tail_redacted_log(log_path, n_lines=25, extra_env_file=extra_env_file)
-        with _HOST_JOBS_LOCK:
-            job = _HOST_JOBS.get(job_id)
-            if job:
-                if killed:
-                    job["status"] = "KILLED"
-                elif timed_out:
-                    job["status"] = "TIMEOUT"
-                else:
-                    job["status"] = "COMPLETED" if returncode == 0 else "FAILED"
-                job["exit_code"] = returncode
-                job["elapsed_seconds"] = elapsed
-                job["summary_log"] = summary
-                job["completed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        if killed:
+            final_status = "KILLED"
+            note = f"[Host Async] 任務已依指令終止 (Killed)。耗時: {elapsed}s"
+        elif timed_out:
+            final_status = "TIMEOUT"
+            note = f"[Host Async] 任務執行逾時 ({timeout}s)，已終止行程樹。"
+        else:
+            final_status = "COMPLETED" if returncode == 0 else "FAILED"
+            note = ""
+        _finalize_job_and_notify(
+            job_id,
+            final_status=final_status,
+            returncode=returncode,
+            elapsed=elapsed,
+            log_path=log_path,
+            extra_env_file=extra_env_file,
+            note=note,
+        )
 
 
 def start_async_host_tool(
@@ -735,6 +1014,8 @@ def start_async_host_tool(
             "exit_code": -1,
         }
 
+    _ensure_state_loaded()
+    proc_create_ft = _get_pid_create_filetime(proc.pid)
     with _HOST_JOBS_LOCK:
         _HOST_JOBS[job_id] = {
             "job_id": job_id,
@@ -742,6 +1023,7 @@ def start_async_host_tool(
             "host_tool": canon,
             "pid": proc.pid,
             "proc": proc,
+            "proc_create_ft": proc_create_ft,
             "status": "RUNNING",
             "exit_code": None,
             "log_file": str(log_path),
@@ -750,7 +1032,9 @@ def start_async_host_tool(
             "start_timestamp": time.time(),
             "elapsed_seconds": 0.0,
             "timeout": effective_timeout,
+            "reattached": False,
         }
+        _save_host_jobs_state_locked()
 
     t = threading.Thread(
         target=_host_job_supervisor,
@@ -777,6 +1061,7 @@ def start_async_host_tool(
 
 
 def poll_host_job(job_id: str) -> dict[str, Any]:
+    _ensure_state_loaded()
     with _HOST_JOBS_LOCK:
         job = _HOST_JOBS.get(job_id)
     if not job:
@@ -821,6 +1106,7 @@ def poll_host_job(job_id: str) -> dict[str, Any]:
 
 
 def stop_host_job(job_id: str) -> dict[str, Any]:
+    _ensure_state_loaded()
     with _HOST_JOBS_LOCK:
         job = _HOST_JOBS.get(job_id)
     if not job:
@@ -840,17 +1126,22 @@ def stop_host_job(job_id: str) -> dict[str, Any]:
 
     with _HOST_JOBS_LOCK:
         job["status"] = "KILLED"
-    proc: subprocess.Popen = job["proc"]
-    _kill_process_tree(proc.pid)
-    try:
-        proc.kill()
-    except Exception:
-        pass
+        _save_host_jobs_state_locked()
+    proc: Optional[subprocess.Popen] = job.get("proc")
+    pid = int(job.get("pid") or 0)
+    if pid > 0:
+        _kill_process_tree(pid)
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
     elapsed = round(time.time() - job["start_timestamp"], 1)
     with _HOST_JOBS_LOCK:
         job["elapsed_seconds"] = elapsed
         job["exit_code"] = 137
         job["completed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _save_host_jobs_state_locked()
     return {
         "status": "success",
         "job_id": job_id,
@@ -864,6 +1155,7 @@ def stop_host_job(job_id: str) -> dict[str, Any]:
 
 
 def list_host_jobs(limit: int = 10) -> list[dict[str, Any]]:
+    _ensure_state_loaded()
     with _HOST_JOBS_LOCK:
         items = list(_HOST_JOBS.values())
     now = time.time()
@@ -881,6 +1173,11 @@ def list_host_jobs(limit: int = 10) -> list[dict[str, Any]]:
                 "elapsed_time": el_str,
                 "started_at": j.get("started_at"),
                 "exit_code": j.get("exit_code"),
+                "reattached": bool(j.get("reattached", False)),
             }
         )
     return out
+
+
+# Re-attach any surviving host jobs immediately when the server reloads this module
+_ensure_state_loaded()

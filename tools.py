@@ -6,7 +6,6 @@ SUPPORTED_TOOLS = [
     "kill_job",
     "list_jobs",
     "file_read",
-    "file_read",
     "read_image",
     "file_write",
     "file_replace",
@@ -33,7 +32,24 @@ SUPPORTED_TOOLS = [
     "list_tool",
     "list_host_tools",
     "run_host_tool",
-    "run_host_tool_async"
+    "run_host_tool_async",
+    "get_colab_status",
+    "create_colab_runtime",
+    "inspect_colab_runtime",
+    "stop_colab_runtime",
+    "restart_colab_kernel",
+    "interrupt_colab_kernel",
+    "run_colab_code",
+    "run_colab_shell",
+    "run_colab_notebook",
+    "install_colab_packages",
+    "colab_list_files",
+    "colab_upload_file",
+    "colab_download_file",
+    "colab_delete_file",
+    "get_colab_web_url",
+    "set_billing_day",
+    "colab_run_async"
 ]
 
 TOOL_HANDLERS = {}
@@ -382,6 +398,198 @@ TOOL_CATALOG = {
                 "args": {"type": "list[str]", "required": False, "default": [], "description": "傳遞給執行檔的參數陣列"},
                 "cwd": {"type": "str", "required": False, "default": "", "description": "相對目前 workspace 專案的子目錄（留空為當前專案根目錄）"},
                 "timeout": {"type": "int", "required": False, "default": 600, "description": "背景任務逾時秒數（預設 600，上限 3600）"},
+                "job_name": {"type": "str", "required": False, "default": "", "description": "自訂任務標籤名稱（選填）"}
+            }
+        }
+    ],
+    "colab": [
+        {
+            "name": "get_colab_status",
+            "description": "查詢 Google Colab 算力單位 (Compute Units) 餘額、每小時燃燒率、可用 GPU/TPU、費率表、續期倒數與目前運行中的雲端實例。任務結束停止實例後務必呼叫以確認燃燒率歸零 (0.00/hr)。",
+            "parameters": {
+                "refresh_pricing": {"type": "bool", "required": False, "default": False, "description": "是否強制同步最新費率表"},
+                "check_update": {"type": "bool", "required": False, "default": False, "description": "是否檢查 Colab Monitor 插件更新"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註（留空為當前啟用帳號）"},
+                "all_accounts": {"type": "bool", "required": False, "default": False, "description": "是否同時整理所有已綁定帳號餘額與活躍實例"}
+            }
+        },
+        {
+            "name": "create_colab_runtime",
+            "description": "直接建立並啟動新的 Google Colab 雲端實例（不需 VS Code）。請合理選型：設定/除錯用 CPU，一般 GPU 用 T4/L4，僅重度 VRAM 需求用 A100/H100。長初始化請改用 colab_run_async。",
+            "parameters": {
+                "accelerator": {"type": "str", "required": False, "default": "CPU", "description": "硬體型號：CPU, T4, L4, G4, A100, H100, V5E1, V6E1"},
+                "name": {"type": "str", "required": False, "default": "", "description": "自訂 session 名稱（選填）"},
+                "high_mem": {"type": "bool", "required": False, "default": False, "description": "是否啟用 High-RAM"},
+                "init_kernel": {"type": "bool", "required": False, "default": True, "description": "是否預熱 kernel 並探測 GPU/RAM/CPU/Disk 規格"},
+                "work_dir": {"type": "str", "required": False, "default": "", "description": "初始工作目錄（預設 /content）"},
+                "packages": {"type": "list[str]", "required": False, "default": [], "description": "啟動時自動安裝的 pip 套件清單"},
+                "env": {"type": "dict", "required": False, "default": {}, "description": "啟動環境變數鍵值對"},
+                "startup_code": {"type": "str", "required": False, "default": "", "description": "啟動後執行的 Python 程式碼"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "inspect_colab_runtime",
+            "description": "探測運行中 Colab 實例的即時硬體規格與使用率（GPU 型號/VRAM/使用率/溫度、RAM、vCPU、/content 磁碟與 Python/CUDA/PyTorch 版本）。",
+            "parameters": {
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint（留空為預設活躍實例）"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "stop_colab_runtime",
+            "description": "停止並釋放指定的 Google Colab 雲端實例以停止 Compute Units 計費（釋放前請先確認需要的輸出已下載或存至 Google Drive）。",
+            "parameters": {
+                "endpoint_or_name": {"type": "str", "required": True, "description": "endpoint ID (例如 m-s-...) 或 session 名稱"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "restart_colab_kernel",
+            "description": "重啟運行中 Colab VM 的 Jupyter Python kernel（清空變數與 GPU VRAM，但保留 VM 不關機）。",
+            "parameters": {
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "interrupt_colab_kernel",
+            "description": "對運行中的 Colab kernel 送出 SIGINT 中斷訊號，停止當前執行但保留變數與 VM。",
+            "parameters": {
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "run_colab_code",
+            "description": "在 Google Colab 執行 Python/IPython 程式碼（可傳字串或工作區內 .py 檔路徑）。一次性任務建議設 auto_stop=True 自動關機；預期超過 45 秒的訓練/推論請改用 colab_run_async 以避免 Cloudflare 逾時/502。",
+            "parameters": {
+                "code": {"type": "str", "required": False, "default": "", "description": "內嵌 Python 程式碼"},
+                "file_path": {"type": "str", "required": False, "default": "", "description": "工作區內 .py 檔案相對路徑（限 WORKSPACE_DIR 內）"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "accelerator": {"type": "str", "required": False, "default": "", "description": "自動建立時使用的硬體（CPU/T4/L4/A100 等）"},
+                "high_mem": {"type": "bool", "required": False, "default": False, "description": "自動建立時是否啟用 High-RAM"},
+                "auto_create": {"type": "bool", "required": False, "default": True, "description": "無活躍實例時是否自動建立"},
+                "auto_stop": {"type": "bool", "required": False, "default": False, "description": "執行完畢後是否自動停止並釋放 VM"},
+                "timeout": {"type": "float", "required": False, "default": 180.0, "description": "逾時秒數"},
+                "save_images_dir": {"type": "str", "required": False, "default": "", "description": "輸出圖片儲存目錄（限 WORKSPACE_DIR 內）"},
+                "env": {"type": "dict", "required": False, "default": {}, "description": "額外環境變數鍵值對"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "run_colab_shell",
+            "description": "在 Google Colab VM 執行 Bash/Shell 指令（如 nvidia-smi、ls、df -h）。長任務請改用 colab_run_async；一次性任務建議 auto_stop=True。",
+            "parameters": {
+                "command": {"type": "str", "required": True, "description": "要在 Colab VM 執行的 Shell 指令"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "accelerator": {"type": "str", "required": False, "default": "", "description": "自動建立時使用的硬體"},
+                "high_mem": {"type": "bool", "required": False, "default": False, "description": "自動建立時是否啟用 High-RAM"},
+                "auto_create": {"type": "bool", "required": False, "default": True, "description": "無活躍實例時是否自動建立"},
+                "auto_stop": {"type": "bool", "required": False, "default": False, "description": "執行完畢後是否自動停止並釋放 VM"},
+                "timeout": {"type": "float", "required": False, "default": 180.0, "description": "逾時秒數"},
+                "cwd": {"type": "str", "required": False, "default": "", "description": "Colab VM 內的工作目錄"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "run_colab_notebook",
+            "description": "直接於 Google Colab 執行工作區內的 Jupyter Notebook (.ipynb) 並將輸出寫回檔案。通常耗時較久，強烈建議改用 colab_run_async 以避免 Cloudflare 逾時/502。",
+            "parameters": {
+                "notebook_path": {"type": "str", "required": True, "description": "工作區內 .ipynb 檔案路徑（限 WORKSPACE_DIR 內）"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "accelerator": {"type": "str", "required": False, "default": "", "description": "自動建立時使用的硬體"},
+                "high_mem": {"type": "bool", "required": False, "default": False, "description": "自動建立時是否啟用 High-RAM"},
+                "auto_create": {"type": "bool", "required": False, "default": True, "description": "無活躍實例時是否自動建立"},
+                "auto_stop": {"type": "bool", "required": False, "default": False, "description": "執行完畢後是否自動停止並釋放 VM"},
+                "in_place": {"type": "bool", "required": False, "default": True, "description": "是否覆寫原 .ipynb"},
+                "output_path": {"type": "str", "required": False, "default": "", "description": "另存輸出 .ipynb 路徑（限 WORKSPACE_DIR 內）"},
+                "cell_indices": {"type": "list[int]", "required": False, "default": [], "description": "選填：只執行指定 cell 索引"},
+                "stop_on_error": {"type": "bool", "required": False, "default": True, "description": "遇錯是否停止"},
+                "timeout": {"type": "float", "required": False, "default": 300.0, "description": "逾時秒數"},
+                "save_images_dir": {"type": "str", "required": False, "default": "", "description": "圖片輸出目錄（限 WORKSPACE_DIR 內）"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "install_colab_packages",
+            "description": "在 Google Colab 實例透過 uv/pip 安裝 Python 套件（支援 packages 清單或工作區內的 requirements.txt）。大型套件安裝建議改用 colab_run_async。",
+            "parameters": {
+                "packages": {"type": "list[str]", "required": False, "default": [], "description": "要安裝的套件清單"},
+                "requirements_file": {"type": "str", "required": False, "default": "", "description": "工作區內的 requirements.txt 路徑（限 WORKSPACE_DIR 內）"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "accelerator": {"type": "str", "required": False, "default": "", "description": "自動建立時使用的硬體"},
+                "high_mem": {"type": "bool", "required": False, "default": False, "description": "自動建立時是否啟用 High-RAM"},
+                "auto_create": {"type": "bool", "required": False, "default": True, "description": "無活躍實例時是否自動建立"},
+                "timeout": {"type": "float", "required": False, "default": 300.0, "description": "逾時秒數"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "colab_list_files",
+            "description": "列出運行中 Google Colab VM 上的檔案與目錄（預設 /content）。",
+            "parameters": {
+                "path": {"type": "str", "required": False, "default": "/content", "description": "Colab VM 目錄路徑"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "colab_upload_file",
+            "description": "將工作區內的檔案或資料夾上傳至 Google Colab VM（限制只能讀取 WORKSPACE_DIR 內路徑以防機密外洩）。",
+            "parameters": {
+                "local_path": {"type": "str", "required": True, "description": "工作區內的檔案或資料夾路徑（限 WORKSPACE_DIR 內）"},
+                "remote_path": {"type": "str", "required": False, "default": "", "description": "Colab VM 目標路徑（預設 /content/<名稱>）"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "accelerator": {"type": "str", "required": False, "default": "", "description": "自動建立時使用的硬體"},
+                "high_mem": {"type": "bool", "required": False, "default": False, "description": "自動建立時是否啟用 High-RAM"},
+                "auto_create": {"type": "bool", "required": False, "default": True, "description": "無活躍實例時是否自動建立"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "colab_download_file",
+            "description": "從 Google Colab VM 下載檔案或資料夾至本機工作區（local_path 留空預設存入當前工作區專案根目錄，方便後續用 file_read / read_image 檢視）。",
+            "parameters": {
+                "remote_path": {"type": "str", "required": True, "description": "Colab VM 來源路徑"},
+                "local_path": {"type": "str", "required": False, "default": "", "description": "工作區目標路徑（限 WORKSPACE_DIR 內，留空存至當前專案根目錄）"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "colab_delete_file",
+            "description": "刪除運行中 Google Colab VM 上的指定檔案。",
+            "parameters": {
+                "remote_path": {"type": "str", "required": True, "description": "Colab VM 上的檔案路徑"},
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "get_colab_web_url",
+            "description": "取得可直接在瀏覽器附掛至現有運行中 Colab VM 的網頁連結（不會多開第二台 VM）。",
+            "parameters": {
+                "session": {"type": "str", "required": False, "default": "", "description": "session 名稱或 endpoint"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "set_billing_day",
+            "description": "設定 Colab 每月額度發放日 (1-31，0 清除) 與每月額度 (CU) 以計算續期倒數與 FIFO 到期額度。",
+            "parameters": {
+                "day_of_month": {"type": "int", "required": True, "description": "每月發放日 1-31（0 為清除）"},
+                "monthly_grant_units": {"type": "int", "required": False, "default": 0, "description": "每月發放 CU 數（例如 Pro=100, AI Pro=200, Pro+=500）"},
+                "account": {"type": "str", "required": False, "default": "", "description": "指定帳號 email 或備註"}
+            }
+        },
+        {
+            "name": "colab_run_async",
+            "description": "在背景非同步執行耗時的 Google Colab 操作（run_colab_code、run_colab_shell、run_colab_notebook、install_colab_packages、create_colab_runtime、inspect_colab_runtime、colab_upload_file、colab_download_file、stop_colab_runtime、restart_colab_kernel），立即回傳 colab_* job_id 以避開 Cloudflare 60-100s 逾時/502。之後用 poll_job_status(job_id) 輪詢進度、kill_job(job_id) 中斷 kernel。",
+            "parameters": {
+                "tool": {"type": "str", "required": True, "description": "要背景執行的 Colab 工具名稱"},
+                "args": {"type": "dict", "required": False, "default": {}, "description": "傳遞給該 Colab 工具的參數物件"},
+                "timeout": {"type": "float", "required": False, "default": 900.0, "description": "背景任務逾時秒數（預設 900，上限 3600）"},
                 "job_name": {"type": "str", "required": False, "default": "", "description": "自訂任務標籤名稱（選填）"}
             }
         }

@@ -155,6 +155,19 @@ def _job_supervisor(job_id: str, container_name: str, log_path: Path, notify: bo
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
         }
         _record_event(event_payload)
+        try:
+            import notifier
+            notifier.emit_job_event(
+                source="docker",
+                job_id=job_id,
+                job_name=job_name,
+                status=final_status,
+                exit_code=returncode,
+                elapsed_seconds=elapsed,
+                summary_log=summary_log,
+            )
+        except Exception as e:
+            print(f"[Bridge Async] 觸發通知失敗: {e}")
 
 def start_async_job(command: str, job_name: Optional[str] = None, log_file: Optional[str] = None, notify_on_complete: bool = True, timeout: Optional[int] = None) -> dict:
     job_id = f"job_{uuid.uuid4().hex[:8]}"

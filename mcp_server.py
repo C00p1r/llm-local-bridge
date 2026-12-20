@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hmac
 import inspect
 import json
 import os
@@ -77,6 +78,10 @@ READ_ONLY_TOOLS = {
     "list_jobs",
     "list_tool",
     "list_host_tools",
+    "get_colab_status",
+    "inspect_colab_runtime",
+    "colab_list_files",
+    "get_colab_web_url",
 }
 
 DESTRUCTIVE_TOOLS = {
@@ -93,6 +98,19 @@ DESTRUCTIVE_TOOLS = {
     "git_push",
     "git_checkout",
     "git_clean",
+    "create_colab_runtime",
+    "stop_colab_runtime",
+    "restart_colab_kernel",
+    "interrupt_colab_kernel",
+    "run_colab_code",
+    "run_colab_shell",
+    "run_colab_notebook",
+    "install_colab_packages",
+    "colab_upload_file",
+    "colab_download_file",
+    "colab_delete_file",
+    "set_billing_day",
+    "colab_run_async",
 }
 
 OPEN_WORLD_TOOLS = {
@@ -102,6 +120,16 @@ OPEN_WORLD_TOOLS = {
     "git_fetch",
     "git_pull",
     "git_push",
+    "create_colab_runtime",
+    "stop_colab_runtime",
+    "run_colab_code",
+    "run_colab_shell",
+    "run_colab_notebook",
+    "install_colab_packages",
+    "colab_upload_file",
+    "colab_download_file",
+    "colab_delete_file",
+    "colab_run_async",
 }
 
 # Extra existing handler from github_client.py that is exposed in server.py (/git/fetch)
@@ -137,6 +165,7 @@ _TYPE_MAP: dict[str, Any] = {
     "dict": dict[str, Any],
     "list": list[Any],
     "list[str]": list[str],
+    "list[int]": list[int],
 }
 
 _SERVER_INSTRUCTIONS = (
@@ -165,6 +194,13 @@ _SERVER_INSTRUCTIONS = (
     "or multi-image qa-vision, ALWAYS use run_host_tool_async(tool=..., args=[...]) instead of run_host_tool, "
     "then poll with poll_job_status(job_id=...) (or kill_job(job_id=...)). "
     "Do NOT run multiple heavy media/benchmark tools in parallel. "
+    "COLAB MONITOR (Google Colab cloud GPU/CPU/TPU): "
+    "Use get_colab_status / create_colab_runtime / run_colab_code / run_colab_shell / run_colab_notebook / "
+    "install_colab_packages / colab_upload_file / colab_download_file / stop_colab_runtime directly — no VS Code needed. "
+    "All local paths for Colab tools are restricted to WORKSPACE_DIR (colab_download_file defaults into the active workspace project). "
+    "For Colab operations expected to exceed 45s, ALWAYS use colab_run_async(tool=..., args={...}) and poll with poll_job_status(job_id=...) "
+    "to avoid Cloudflare 502 timeouts. Right-size hardware (CPU for setup, T4/L4 for standard GPU, A100 only when needed). "
+    "ALWAYS stop Colab runtimes (auto_stop=True or stop_colab_runtime) when done after saving outputs, and confirm burn rate returns to 0.00/hr via get_colab_status. "
     "To visually inspect local images (.png, .jpg, .webp, .gif, etc.), always use read_image(path=...) instead of file_read. "
     "Prefer grep_code / find_definition / get_outline before reading large files. "
     "Do not run git commands via execute_command; use the dedicated git_* tools."
@@ -340,6 +376,7 @@ def _format_tool_result(
             "git_dirty",
             "rolled_back",
             "host_tool",
+            "colab_tool",
         ):
             if key in res and res[key] is not None:
                 meta[key] = res[key]
@@ -652,7 +689,12 @@ def create_mcp_server(
     # Public health endpoint
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> Response:
+        import colab_bridge
+        import notifier
+
         docker_status = await asyncio.to_thread(_check_docker_status)
+        colab_status = colab_bridge.get_colab_availability()
+        notif_status = notifier.get_notifier_status()
         return JSONResponse(
             {
                 "status": "ok",
@@ -660,8 +702,107 @@ def create_mcp_server(
                 "auth_mode": auth_mode,
                 "tool_count": len(specs),
                 "docker": docker_status,
+                "colab": colab_status,
+                "notifier": {
+                    "tampermonkey_online": notif_status["tampermonkey_online"],
+                    "connected_clients": notif_status["connected_clients"],
+                    "pending_count": notif_status["pending_count"],
+                    "desktop_fallback_enabled": notif_status["desktop_fallback_enabled"],
+                },
+                "runtime": {
+                    "git_sha": os.getenv("MCP_GIT_SHA", ""),
+                    "git_dirty": os.getenv("MCP_GIT_DIRTY", "") == "1",
+                    "started_at": os.getenv("MCP_STARTED_AT", ""),
+                    "reload_reason": os.getenv("MCP_RELOAD_REASON", "direct"),
+                },
             }
         )
+
+    # Authenticated async-job notification endpoints (Tampermonkey auto-type + local fallback)
+    def _verify_notify_auth(request: Request) -> Optional[Response]:
+        if auth_mode == "none":
+            return None
+        expected_tokens = [t for t in (os.getenv("MCP_NOTIFY_TOKEN", "").strip(), auth_token.strip()) if t]
+        if not expected_tokens:
+            return JSONResponse({"error": "notify_auth_unconfigured"}, status_code=403)
+        auth_header = request.headers.get("authorization", "")
+        candidate = ""
+        if auth_header.lower().startswith("bearer "):
+            candidate = auth_header[7:].strip()
+        if not candidate:
+            candidate = request.headers.get("x-api-key", "").strip()
+        if not candidate or not any(
+            hmac.compare_digest(candidate.encode("utf-8"), exp.encode("utf-8"))
+            for exp in expected_tokens
+        ):
+            return JSONResponse({"error": "unauthorized", "message": "Invalid Bearer token"}, status_code=401)
+        return None
+
+    @mcp.custom_route("/events/poll", methods=["GET"])
+    async def _events_poll(request: Request) -> Response:
+        import notifier
+
+        err_resp = _verify_notify_auth(request)
+        if err_resp is not None:
+            return err_resp
+        qp = request.query_params
+        payload = notifier.poll_events(
+            client_id=qp.get("client_id", ""),
+            visible=qp.get("visible", "0").lower() in ("1", "true", "yes"),
+            has_conv=qp.get("has_conv", "0").lower() in ("1", "true", "yes"),
+            auto_send=qp.get("auto_send", "1").lower() in ("1", "true", "yes"),
+            url=qp.get("url", ""),
+        )
+        return JSONResponse(payload)
+
+    @mcp.custom_route("/events/ack", methods=["POST"])
+    async def _events_ack(request: Request) -> Response:
+        import notifier
+
+        err_resp = _verify_notify_auth(request)
+        if err_resp is not None:
+            return err_resp
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+        res = notifier.ack_event(
+            event_id=str(body.get("event_id", "")),
+            delivered=bool(body.get("delivered", False)),
+            reason=str(body.get("reason", "")),
+            client_id=str(body.get("client_id", "")),
+            release_lease=bool(body.get("release_lease", False)),
+        )
+        status_code = 404 if res.get("status") == "not_found" else (400 if res.get("status") == "error" else 200)
+        return JSONResponse(res, status_code=status_code)
+
+    @mcp.custom_route("/events/status", methods=["GET"])
+    async def _events_status(request: Request) -> Response:
+        import notifier
+
+        err_resp = _verify_notify_auth(request)
+        if err_resp is not None:
+            return err_resp
+        return JSONResponse(notifier.get_notifier_status())
+
+    @mcp.custom_route("/events/test", methods=["POST"])
+    async def _events_test(request: Request) -> Response:
+        import notifier
+
+        err_resp = _verify_notify_auth(request)
+        if err_resp is not None:
+            return err_resp
+        ev = notifier.emit_job_event(
+            source="test",
+            job_id=f"test_{int(time.time()) % 100000}",
+            job_name="notification-self-test",
+            tool="notifier",
+            status="COMPLETED",
+            exit_code=0,
+            elapsed_seconds=0.1,
+            summary_log="Tampermonkey 自動打字 + Windows Toast fallback 測試成功。",
+        )
+        return JSONResponse({"status": "ok", "event": ev})
 
     # OAuth login / consent routes and root protected-resource metadata fallback
     if oauth_provider is not None:
@@ -741,13 +882,14 @@ def create_http_app(
             host=host,
         )
 
-    # In bearer mode, protect MCP routes while leaving /health and ephemeral /img/<token> public
+    # In bearer mode, protect MCP routes while leaving /health, /img/<token>,
+    # and /events/* (which validates MCP_NOTIFY_TOKEN / auth_token itself) accessible
     if auth_mode == "bearer":
         app.add_middleware(
             BearerTokenMiddleware,
             expected_token=auth_token,
             public_paths={"/health"},
-            public_prefixes=("/img/",),
+            public_prefixes=("/img/", "/events/"),
         )
 
     # CORS middleware for web clients / Gemini DevMode

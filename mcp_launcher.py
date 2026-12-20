@@ -38,7 +38,10 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO = "C00p1r/llm-local-bridge"
 DEFAULT_BRANCH = "main"
 DEFAULT_POLL_INTERVAL = 60
+DEFAULT_WATCH_DEBOUNCE = 1.5
 DEFAULT_PORT = int(os.getenv("MCP_PORT", "8001"))
+
+_WATCH_IGNORED_NAMES = {"mcp_launcher.py"}
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 _GITHUB_REMOTE_RE = re.compile(
@@ -156,20 +159,65 @@ def has_dirty_tracked_files(base_dir: Path = BASE_DIR) -> list[str]:
     return []
 
 
-def pull_latest(branch: str, *, force_reset: bool = False, base_dir: Path = BASE_DIR) -> tuple[bool, str]:
+def _parse_porcelain_paths(status_lines: list[str]) -> list[str]:
+    paths: list[str] = []
+    for line in status_lines:
+        # Format: "M path" or "MM path" or "R  old -> new" (already stripped by caller)
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        p = parts[1].strip()
+        if " -> " in p:
+            old_p, new_p = p.split(" -> ", 1)
+            paths.extend([old_p.strip().replace("\\", "/"), new_p.strip().replace("\\", "/")])
+        else:
+            paths.append(p.strip().strip('"').replace("\\", "/"))
+    return sorted(set(p for p in paths if p))
+
+
+def get_remote_changed_files(branch: str, base_dir: Path = BASE_DIR) -> tuple[bool, list[str], str]:
+    """Return (ok, changed_paths, error_msg) between HEAD and origin/<branch>."""
+    res = subprocess.run(
+        ["git", "diff", "--name-only", f"HEAD..origin/{branch}"],
+        cwd=str(base_dir),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if res.returncode != 0:
+        return False, [], res.stderr.strip() or "git diff 失敗"
+    files = sorted({line.strip().replace("\\", "/") for line in res.stdout.splitlines() if line.strip()})
+    return True, files, ""
+
+
+def pull_latest(
+    branch: str,
+    *,
+    force_reset: bool = False,
+    strategy: str = "safe",
+    base_dir: Path = BASE_DIR,
+) -> tuple[bool, str]:
     """Pull latest commits safely.
 
-    Returns (updated, message). Never runs `reset --hard` unless `force_reset=True`.
+    Strategies:
+    - 'safe':     `git pull --ff-only`; skip if any tracked file has local edits.
+    - 'stash-ff': fetch first; if remote changes do NOT overlap dirty tracked files,
+                  stash those tracked files, `git pull --ff-only`, then `git stash pop`.
+    - 'reset':    `git reset --hard origin/<branch>` (same as force_reset=True).
+
+    Returns (updated, message).
     """
-    if not force_reset:
-        dirty = has_dirty_tracked_files(base_dir)
-        if dirty:
-            preview = ", ".join(dirty[:5])
-            extra = f" 等共 {len(dirty)} 項" if len(dirty) > 5 else ""
-            return (
-                False,
-                f"偵測到本地有未提交的追蹤檔修改 ({preview}{extra})，已跳過自動拉取以免覆蓋你的程式。請先 commit/stash 或加上 --force-reset。",
-            )
+    eff_strategy = "reset" if force_reset else (strategy or "safe").strip().lower()
+    dirty_lines = has_dirty_tracked_files(base_dir)
+    dirty_paths = _parse_porcelain_paths(dirty_lines)
+
+    if eff_strategy == "safe" and dirty_lines:
+        preview = ", ".join(dirty_lines[:5])
+        extra = f" 等共 {len(dirty_lines)} 項" if len(dirty_lines) > 5 else ""
+        return (
+            False,
+            f"偵測到本地有未提交的追蹤檔修改 ({preview}{extra})，已跳過自動拉取以免覆蓋你的程式。請先 commit/stash、使用 --update-strategy stash-ff、或加上 --force-reset。",
+        )
 
     fetch_res = subprocess.run(
         ["git", "fetch", "origin", branch],
@@ -181,7 +229,7 @@ def pull_latest(branch: str, *, force_reset: bool = False, base_dir: Path = BASE
     if fetch_res.returncode != 0:
         return False, f"git fetch 失敗: {fetch_res.stderr.strip()}"
 
-    if force_reset:
+    if eff_strategy == "reset":
         reset_res = subprocess.run(
             ["git", "reset", "--hard", f"origin/{branch}"],
             cwd=str(base_dir),
@@ -193,6 +241,52 @@ def pull_latest(branch: str, *, force_reset: bool = False, base_dir: Path = BASE
             return False, f"git reset --hard 失敗: {reset_res.stderr.strip()}"
         return True, f"已強制對齊 origin/{branch}"
 
+    if eff_strategy == "stash-ff" and dirty_paths:
+        diff_ok, remote_files, diff_err = get_remote_changed_files(branch, base_dir)
+        if not diff_ok:
+            return False, f"無法比對遠端變更檔案（已跳過 stash-ff）: {diff_err}"
+        overlap = sorted(set(dirty_paths) & set(remote_files))
+        if overlap:
+            preview = ", ".join(overlap[:5])
+            extra = f" 等共 {len(overlap)} 個檔案" if len(overlap) > 5 else ""
+            return (
+                False,
+                f"遠端更新與本地未提交修改重疊 ({preview}{extra})，已安全跳過以免衝突。請先手動 commit/merge。",
+            )
+        stash_res = subprocess.run(
+            ["git", "stash", "push", "-m", "mcp-launcher-auto-stash", "--", *dirty_paths],
+            cwd=str(base_dir),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if stash_res.returncode != 0:
+            return False, f"git stash push 失敗: {stash_res.stderr.strip()}"
+
+        pull_res = subprocess.run(
+            ["git", "pull", "--ff-only", "origin", branch],
+            cwd=str(base_dir),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        pop_res = subprocess.run(
+            ["git", "stash", "pop"],
+            cwd=str(base_dir),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if pull_res.returncode != 0:
+            extra_warn = f"（stash pop 異常: {pop_res.stderr.strip()}）" if pop_res.returncode != 0 else ""
+            return False, f"git pull --ff-only 失敗（可能分支已分岔）{extra_warn}: {pull_res.stderr.strip()}"
+        if pop_res.returncode != 0:
+            return (
+                True,
+                f"已拉取 origin/{branch}，但 git stash pop 發生異常（已保留在 stash 中，請手動 `git stash list` 檢查）: {pop_res.stderr.strip()}",
+            )
+        return True, f"已安全 stash-ff 拉取 origin/{branch}（保留本地未衝突修改: {', '.join(dirty_paths[:4])}）"
+
     pull_res = subprocess.run(
         ["git", "pull", "--ff-only", "origin", branch],
         cwd=str(base_dir),
@@ -203,6 +297,54 @@ def pull_latest(branch: str, *, force_reset: bool = False, base_dir: Path = BASE
     if pull_res.returncode != 0:
         return False, f"git pull --ff-only 失敗（可能分支已分岔）: {pull_res.stderr.strip()}"
     return True, f"已安全拉取 origin/{branch} 最新內容"
+
+
+def collect_local_watch_state(base_dir: Path = BASE_DIR) -> dict[Path, tuple[int, int]]:
+    """Collect (mtime_ns, size) for runtime Python sources and .env."""
+    state: dict[Path, tuple[int, int]] = {}
+    targets: list[Path] = []
+    try:
+        targets.extend(p for p in base_dir.glob("*.py") if p.name not in _WATCH_IGNORED_NAMES)
+        handlers_dir = base_dir / "handlers"
+        if handlers_dir.is_dir():
+            targets.extend(handlers_dir.glob("*.py"))
+        env_file = base_dir / ".env"
+        if env_file.is_file():
+            targets.append(env_file)
+    except Exception:
+        return state
+
+    for path in targets:
+        try:
+            st = path.stat()
+            state[path.resolve()] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return state
+
+
+def get_launcher_stat(base_dir: Path = BASE_DIR) -> Optional[tuple[int, int]]:
+    p = base_dir / "mcp_launcher.py"
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def validate_python_files(paths: list[Path]) -> Optional[str]:
+    """Syntax-check changed Python files without creating .pyc artifacts."""
+    for path in paths:
+        if path.suffix.lower() != ".py" or not path.is_file():
+            continue
+        try:
+            src = path.read_text(encoding="utf-8")
+            compile(src, str(path), "exec")
+        except SyntaxError as exc:
+            return f"{path.name}:{exc.lineno}: {exc.msg}"
+        except Exception as exc:
+            return f"{path.name}: {exc}"
+    return None
 
 
 def _stop_process(proc: Optional[subprocess.Popen], label: str, timeout: float = 5.0) -> None:
@@ -388,6 +530,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Use `git reset --hard origin/<branch>` on update (WARNING: discards uncommitted local edits).",
     )
+    parser.add_argument(
+        "--update-strategy",
+        choices=["safe", "stash-ff", "reset"],
+        default=os.getenv("MCP_UPDATE_STRATEGY", "safe").strip().lower() or "safe",
+        help="GitHub auto-update strategy: safe (default), stash-ff (only if no file overlap), or reset.",
+    )
+    parser.add_argument(
+        "--no-watch-local",
+        action="store_true",
+        default=not _env_bool("MCP_WATCH_LOCAL", True),
+        help="Disable local file watcher auto-restart for mcp_server.py.",
+    )
+    parser.add_argument(
+        "--watch-debounce",
+        type=float,
+        default=float(os.getenv("MCP_WATCH_DEBOUNCE", str(DEFAULT_WATCH_DEBOUNCE))),
+        help=f"Debounce window in seconds for local file changes (default: {DEFAULT_WATCH_DEBOUNCE}).",
+    )
     return parser.parse_args(argv)
 
 
@@ -395,6 +555,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
     python_exe = _get_python_executable()
     auto_update = not args.no_auto_update
+    update_strategy = "reset" if args.force_reset else args.update_strategy
+    watch_local = not args.no_watch_local
+    watch_debounce = max(0.5, float(args.watch_debounce))
     poll_interval = max(15, int(args.poll_interval))
     repo = args.repo or detect_github_repo()
     branch = args.branch or detect_git_branch()
@@ -404,7 +567,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     print(" LLM Local Bridge — MCP Unified Launcher")
     print("=" * 64)
     print(f" Repo / Branch : {repo} @ {branch}")
-    print(f" Auto-update   : {'ON (every ' + str(poll_interval) + 's, ' + ('reset --hard' if args.force_reset else 'safe ff-only') + ')' if auto_update else 'OFF'}")
+    print(f" Auto-update   : {'ON (every ' + str(poll_interval) + 's, strategy=' + update_strategy + ')' if auto_update else 'OFF'}")
+    print(f" Local watch   : {'ON (debounce ' + f'{watch_debounce:.1f}' + 's, syntax-guarded)' if watch_local else 'OFF'}")
     print(f" Auth mode     : {args.auth_mode}")
     print(f" Local bind    : http://{args.host}:{args.port}{norm_path}")
 
@@ -414,7 +578,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         remote_sha = get_remote_head_sha(repo, branch)
         if local_sha and remote_sha and local_sha != remote_sha:
             print(f"[Launcher] 啟動前偵測到遠端更新: {local_sha[:7]} -> {remote_sha[:7]}")
-            ok, msg = pull_latest(branch, force_reset=args.force_reset)
+            ok, msg = pull_latest(branch, force_reset=args.force_reset, strategy=update_strategy)
             print(f"[Launcher] {msg}")
             if ok:
                 # Re-exec launcher itself so updated launcher/dependencies take effect immediately
@@ -467,16 +631,44 @@ def main(argv: Optional[list[str]] = None) -> None:
             stateful=args.stateful,
         )
 
-        def start_mcp() -> subprocess.Popen:
-            print("[Launcher] 啟動 mcp_server.py...")
-            return subprocess.Popen(mcp_cmd, cwd=str(BASE_DIR))
+        mcp_started_at = 0.0
 
-        mcp_proc = start_mcp()
+        def start_mcp(reason: str = "initial") -> subprocess.Popen:
+            nonlocal mcp_started_at
+            env = os.environ.copy()
+            env["MCP_GIT_SHA"] = (get_local_head_sha() or "")[:12]
+            env["MCP_GIT_DIRTY"] = "1" if has_dirty_tracked_files() else "0"
+            env["MCP_STARTED_AT"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())
+            env["MCP_RELOAD_REASON"] = reason
+            print(f"[Launcher] 啟動 mcp_server.py (reason={reason}, sha={env['MCP_GIT_SHA'][:7] or 'unknown'}, dirty={env['MCP_GIT_DIRTY']})...")
+            mcp_started_at = time.time()
+            return subprocess.Popen(mcp_cmd, cwd=str(BASE_DIR), env=env)
+
+        mcp_proc = start_mcp("initial")
         last_check_ts = time.time()
         last_skipped_sha: Optional[str] = None
+        last_skipped_dirty: tuple[str, ...] = ()
+
+        # Local file watcher state
+        watch_baseline = collect_local_watch_state()
+        launcher_baseline = get_launcher_stat()
+        launcher_warned_stat: Optional[tuple[int, int]] = None
+        pending_watch_state: Optional[dict[Path, tuple[int, int]]] = None
+        pending_change_ts = 0.0
+        last_syntax_err_sig: Optional[str] = None
+        crash_streak = 0
+
+        def _restart_mcp(reason: str) -> None:
+            nonlocal mcp_proc, watch_baseline, pending_watch_state, last_syntax_err_sig, crash_streak
+            _stop_process(mcp_proc, "mcp_server.py")
+            watch_baseline = collect_local_watch_state()
+            pending_watch_state = None
+            last_syntax_err_sig = None
+            crash_streak = 0
+            mcp_proc = start_mcp(reason)
 
         while True:
-            time.sleep(2.0)
+            time.sleep(0.5 if watch_local else 2.0)
 
             # Check tunnel health
             if tunnel_proc is not None and tunnel_proc.poll() is not None:
@@ -493,7 +685,6 @@ def main(argv: Optional[list[str]] = None) -> None:
                     if new_url and new_url != public_url:
                         public_url = new_url
                         print(f"[Launcher] 新 Tunnel URL: {public_url}{norm_path}（請更新 Gemini Web Connector 網址）")
-                        _stop_process(mcp_proc, "mcp_server.py")
                         mcp_cmd = build_mcp_command(
                             python_exe=python_exe,
                             host=args.host,
@@ -504,13 +695,69 @@ def main(argv: Optional[list[str]] = None) -> None:
                             allow_any_host=allow_any_host,
                             stateful=args.stateful,
                         )
-                        mcp_proc = start_mcp()
+                        _restart_mcp("tunnel-url-change")
 
-            # Auto-restart mcp_server if it crashes unexpectedly
+            # Auto-restart mcp_server if it crashes unexpectedly (with backoff on crash loop)
             if mcp_proc.poll() is not None:
-                print(f"[Launcher] WARNING: mcp_server.py 已結束 (code={mcp_proc.returncode})，3 秒後重啟...")
-                time.sleep(3.0)
-                mcp_proc = start_mcp()
+                uptime = time.time() - mcp_started_at
+                if uptime < 5.0:
+                    crash_streak += 1
+                else:
+                    crash_streak = 0
+                delay = min(30.0, 3.0 * (2 ** max(0, crash_streak - 1)))
+                print(f"[Launcher] WARNING: mcp_server.py 已結束 (code={mcp_proc.returncode}, uptime={uptime:.1f}s)，{delay:.0f} 秒後重啟...")
+                time.sleep(delay)
+                mcp_proc = start_mcp("crash-restart")
+                watch_baseline = collect_local_watch_state()
+
+            # Reset crash streak once healthy
+            if crash_streak > 0 and (time.time() - mcp_started_at) >= 10.0:
+                crash_streak = 0
+
+            # Local file watcher (syntax-guarded hot restart, preserves Cloudflare Tunnel)
+            if watch_local:
+                cur_launcher_stat = get_launcher_stat()
+                if (
+                    cur_launcher_stat is not None
+                    and launcher_baseline is not None
+                    and cur_launcher_stat != launcher_baseline
+                    and cur_launcher_stat != launcher_warned_stat
+                ):
+                    launcher_warned_stat = cur_launcher_stat
+                    print("[Launcher] 偵測到 mcp_launcher.py 本機已變更（為保留 Cloudflare Tunnel 網址不會自動重啟 launcher，請於方便時手動重啟）。")
+
+                cur_state = collect_local_watch_state()
+                if cur_state != watch_baseline:
+                    if pending_watch_state != cur_state:
+                        pending_watch_state = cur_state
+                        pending_change_ts = time.time()
+                    elif (time.time() - pending_change_ts) >= watch_debounce:
+                        changed_paths = sorted(
+                            {
+                                p
+                                for p in (set(cur_state) | set(watch_baseline))
+                                if cur_state.get(p) != watch_baseline.get(p)
+                            },
+                            key=lambda p: str(p),
+                        )
+                        syntax_err = validate_python_files(changed_paths)
+                        if syntax_err:
+                            err_sig = f"{syntax_err}|{changed_paths}"
+                            if err_sig != last_syntax_err_sig:
+                                last_syntax_err_sig = err_sig
+                                print(f"[Launcher] 偵測到本地變更但有語法錯誤，暫緩重啟（保持舊服務運作）: {syntax_err}")
+                            watch_baseline = cur_state
+                            pending_watch_state = None
+                        else:
+                            names = ", ".join(
+                                str(p.relative_to(BASE_DIR)) if p.is_relative_to(BASE_DIR) else p.name
+                                for p in changed_paths[:6]
+                            )
+                            extra = f" 等 {len(changed_paths)} 檔" if len(changed_paths) > 6 else ""
+                            print(f"[Launcher] 偵測到本地程式碼更新 ({names}{extra})，正在熱重啟 mcp_server.py（保留 Cloudflare Tunnel）...")
+                            _restart_mcp("local-change")
+                else:
+                    pending_watch_state = None
 
             # Poll GitHub for updates
             if auto_update and (time.time() - last_check_ts >= poll_interval):
@@ -518,19 +765,21 @@ def main(argv: Optional[list[str]] = None) -> None:
                 local_sha = get_local_head_sha()
                 remote_sha = get_remote_head_sha(repo, branch)
                 if local_sha and remote_sha and local_sha != remote_sha:
-                    if remote_sha == last_skipped_sha:
+                    cur_dirty = tuple(has_dirty_tracked_files())
+                    # Retry immediately if working tree state changed (e.g. user committed/stashed)
+                    if remote_sha == last_skipped_sha and cur_dirty == last_skipped_dirty:
                         continue
-                    print(f"[Launcher] 發現 GitHub 新 Commit: {local_sha[:7]} -> {remote_sha[:7]}")
-                    ok, msg = pull_latest(branch, force_reset=args.force_reset)
+                    print(f"[Launcher] 發現 GitHub 新 Commit: {local_sha[:7]} -> {remote_sha[:7]} (strategy={update_strategy})")
+                    ok, msg = pull_latest(branch, force_reset=args.force_reset, strategy=update_strategy)
                     print(f"[Launcher] {msg}")
                     if ok:
                         last_skipped_sha = None
+                        last_skipped_dirty = ()
                         print("[Launcher] 更新完成，重啟 mcp_server.py（保留 Cloudflare Tunnel 不中斷）...")
-                        _stop_process(mcp_proc, "mcp_server.py")
-                        mcp_proc = start_mcp()
+                        _restart_mcp("github-update")
                     else:
-                        # Avoid spamming the same warning every poll cycle
                         last_skipped_sha = remote_sha
+                        last_skipped_dirty = cur_dirty
     except KeyboardInterrupt:
         print("\n[Launcher] 收到中斷訊號，正在關閉所有服務...")
     finally:
