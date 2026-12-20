@@ -21,18 +21,3 @@ def register_host_handlers():
             cwd=cwd,
             timeout=timeout,
         )
-
-    @register_tool("run_host_tool_async")
-    async def _handle_run_host_tool_async(params: Dict[str, Any]):
-        tool = params.get("tool", "")
-        args = params.get("args") or []
-        cwd = params.get("cwd", "")
-        timeout = params.get("timeout")
-        job_name = params.get("job_name")
-        return host_tools.start_async_host_tool(
-            tool=tool,
-            args=args,
-            cwd=cwd,
-            timeout=timeout,
-            job_name=job_name,
-        )

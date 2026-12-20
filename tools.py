@@ -32,8 +32,7 @@ SUPPORTED_TOOLS = [
     "capture_memory",
     "list_tool",
     "list_host_tools",
-    "run_host_tool",
-    "run_host_tool_async"
+    "run_host_tool"
 ]
 
 TOOL_HANDLERS = {}
@@ -366,23 +365,12 @@ TOOL_CATALOG = {
         },
         {
             "name": "run_host_tool",
-            "description": "直接於 Windows 主機（非 Docker Linux 沙盒）同步執行白名單內的 CLI 工具，適合短時間（<45s）完成的操作，支援 gflow、youtube-uploader、ffmpeg、ffprobe、qa-vision、yt-dlp、ingest-sources、split-and-score、bench-proxy-res。長時間任務請優先改用 run_host_tool_async 以避免 Cloudflare/HTTP 逾時或 502。",
+            "description": "直接於 Windows 主機（非 Docker Linux 沙盒）執行白名單內的 CLI 工具，支援 gflow、youtube-uploader、ffmpeg、ffprobe、qa-vision（ai-slop/qa_vision.py）。以 shell=False 傳遞參數陣列，並鎖定工作目錄於當前 workspace。呼叫上述工具時必須優先使用此工具，而非 execute_command。",
             "parameters": {
-                "tool": {"type": "str", "required": True, "description": "主機白名單工具名稱（先用 list_host_tools 查看）"},
+                "tool": {"type": "str", "required": True, "description": "主機白名單工具名稱（如 gflow、youtube-uploader、ffmpeg、ffprobe、qa-vision）"},
                 "args": {"type": "list[str]", "required": False, "default": [], "description": "傳遞給執行檔的參數陣列（例如 [\"-i\", \"input.mp4\", \"output.mp4\"] 或 [\"ai-slop/clips/A2_v2/shot4_v2_timeline.jpg\", \"--action\", \"...\"]）"},
                 "cwd": {"type": "str", "required": False, "default": "", "description": "相對目前 workspace 專案的子目錄（留空為當前專案根目錄）"},
                 "timeout": {"type": "int", "required": False, "default": 180, "description": "逾時秒數（預設 180，上限 3600）"}
-            }
-        },
-        {
-            "name": "run_host_tool_async",
-            "description": "在 Windows 主機背景非同步啟動長時間執行的白名單工具（如 bench-proxy-res、split-and-score、ingest-sources、gflow、youtube-uploader、大型 ffmpeg 轉檔、多張 qa-vision），立即回傳 host_* job_id 以避免 Cloudflare 逾時/502。之後用 poll_job_status(job_id) 查詢進度與輸出、kill_job(job_id) 終止。",
-            "parameters": {
-                "tool": {"type": "str", "required": True, "description": "主機白名單工具名稱（先用 list_host_tools 查看）"},
-                "args": {"type": "list[str]", "required": False, "default": [], "description": "傳遞給執行檔的參數陣列"},
-                "cwd": {"type": "str", "required": False, "default": "", "description": "相對目前 workspace 專案的子目錄（留空為當前專案根目錄）"},
-                "timeout": {"type": "int", "required": False, "default": 600, "description": "背景任務逾時秒數（預設 600，上限 3600）"},
-                "job_name": {"type": "str", "required": False, "default": "", "description": "自訂任務標籤名稱（選填）"}
             }
         }
     ]
