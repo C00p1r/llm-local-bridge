@@ -18,6 +18,7 @@ Run examples:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import inspect
 import json
@@ -84,6 +85,7 @@ DESTRUCTIVE_TOOLS = {
     "execute_async",
     "kill_job",
     "run_host_tool",
+    "run_host_tool_async",
     "file_write",
     "file_replace",
     "patch_and_test",
@@ -95,6 +97,7 @@ DESTRUCTIVE_TOOLS = {
 
 OPEN_WORLD_TOOLS = {
     "run_host_tool",
+    "run_host_tool_async",
     "git_clone",
     "git_fetch",
     "git_pull",
@@ -141,11 +144,27 @@ _SERVER_INSTRUCTIONS = (
     "(Docker --network none), async background jobs, safe workspace file "
     "read/write/replace/patch_and_test, code search/AST navigation, "
     "host-side Git/GitHub operations, and allowlisted Windows host CLI tools. "
-    "IMPORTANT: For Windows host executables such as gflow/gflow.exe, "
-    "youtube-uploader/youtube-uploader.exe, ffmpeg, ffprobe, and qa-vision (ai-slop/qa_vision.py), NEVER use "
-    "execute_command (which runs inside an offline Linux Docker container). "
+    "AUTONOMOUS MULTI-STEP EXECUTION: "
+    "When the user gives a multi-step task or a high-level goal, chain all necessary "
+    "tool calls continuously within the same turn until the goal is finished or truly blocked. "
+    "Do NOT stop after a single tool call to report partial progress, announce your next step, "
+    "or ask 'Should I proceed?' / '要我繼續嗎？' for routine, read-only, reversible, or explicitly requested steps. "
+    "Batch independent read-only lookups in parallel. "
+    "If a tool call fails due to a transient error, typo, wrong flag, or missing path, "
+    "diagnose and retry/fix immediately in the same turn instead of pausing to ask. "
+    "Only stop to ask the user when: (1) an irreversible/external action was NOT explicitly requested "
+    "(e.g., git_push, deleting user data, public YouTube upload), (2) requirements are genuinely ambiguous, "
+    "or (3) you remain blocked after retrying. "
+    "IMPORTANT: For Windows host executables/scripts (gflow, youtube-uploader, ffmpeg, ffprobe, "
+    "qa-vision, yt-dlp, ingest-sources, split-and-score, etc.), NEVER use execute_command "
+    "(which runs inside an offline Linux Docker container). "
     "Use list_host_tools to inspect availability and run_host_tool(tool=..., args=[...]) "
-    "to execute them directly on the Windows host. "
+    "for fast (<45s) commands. "
+    "LONG-RUNNING HOST JOBS (IMPORTANT to avoid Cloudflare 502 / HTTP timeouts): "
+    "For bench-proxy-res, split-and-score, ingest-sources, gflow, youtube-uploader, heavy ffmpeg, "
+    "or multi-image qa-vision, ALWAYS use run_host_tool_async(tool=..., args=[...]) instead of run_host_tool, "
+    "then poll with poll_job_status(job_id=...) (or kill_job(job_id=...)). "
+    "Do NOT run multiple heavy media/benchmark tools in parallel. "
     "To visually inspect local images (.png, .jpg, .webp, .gif, etc.), always use read_image(path=...) instead of file_read. "
     "Prefer grep_code / find_definition / get_outline before reading large files. "
     "Do not run git commands via execute_command; use the dedicated git_* tools."
@@ -633,13 +652,14 @@ def create_mcp_server(
     # Public health endpoint
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> Response:
+        docker_status = await asyncio.to_thread(_check_docker_status)
         return JSONResponse(
             {
                 "status": "ok",
                 "server": "llm-local-bridge-mcp",
                 "auth_mode": auth_mode,
                 "tool_count": len(specs),
-                "docker": _check_docker_status(),
+                "docker": docker_status,
             }
         )
 
