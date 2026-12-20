@@ -27,13 +27,21 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 import config
 
 DEFAULT_HOST_TIMEOUT_SEC = 120
+DEFAULT_ASYNC_HOST_TIMEOUT_SEC = 600
 MAX_HOST_TIMEOUT_SEC = 3600
+
+_HOST_JOBS: dict[str, dict[str, Any]] = {}
+_HOST_JOBS_LOCK = threading.Lock()
+_HOST_LOG_DIR = Path(config.current_dir) / ".bridge_host_logs"
 
 # Env vars stripped before spawning host CLI tools (least privilege)
 _REDACTED_ENV_VARS = {
@@ -177,17 +185,6 @@ _BUILTIN_TOOLS: dict[str, dict[str, Any]] = {
             str(Path(config.current_dir) / "workspace" / "ai-slop" / "bench_proxy_res.py"),
         ],
         "description": "ai-slop proxy resolution benchmark script (workspace/ai-slop/bench_proxy_res.py, default timeout 300s)",
-    },
-    "stitch-ranking": {
-        "aliases": ["stitch-ranking", "stitch_ranking", "stitch_ranking.py"],
-        "env_var": "HOST_TOOL_STITCH_RANKING",
-        "script": True,
-        "default_timeout": 300,
-        "candidates": [
-            str(Path(config.WORKSPACE_DIR) / "ai-slop" / "stitch_ranking.py"),
-            str(Path(config.current_dir) / "workspace" / "ai-slop" / "stitch_ranking.py"),
-        ],
-        "description": "ai-slop 1080x1920 Ranking Short stitcher (workspace/ai-slop/stitch_ranking.py, default timeout 300s)",
     },
 }
 
@@ -537,3 +534,342 @@ async def run_host_tool(
             "output": f"[Host] 執行 {canon} 異常: {_redact_secrets(str(e), extra_env_file=extra_env_file)}",
             "exit_code": -1,
         }
+
+
+def _tail_redacted_log(log_path: Path, n_lines: int = 30, extra_env_file: Optional[Path] = None) -> str:
+    if not log_path.exists():
+        return ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        raw = "".join(lines[-n_lines:]).strip()
+        return _truncate_output(_redact_secrets(raw, extra_env_file=extra_env_file))
+    except Exception as e:
+        return f"[讀取記錄失敗: {e}]"
+
+
+def _host_job_supervisor(
+    job_id: str,
+    proc: subprocess.Popen,
+    log_path: Path,
+    timeout: int,
+    extra_env_file: Optional[Path],
+) -> None:
+    start_ts = time.time()
+    timed_out = False
+    killed = False
+    returncode = -1
+    try:
+        while proc.poll() is None:
+            elapsed = time.time() - start_ts
+            with _HOST_JOBS_LOCK:
+                job = _HOST_JOBS.get(job_id)
+                if job and job.get("status") == "KILLED":
+                    killed = True
+                    break
+                if job:
+                    job["elapsed_seconds"] = round(elapsed, 1)
+            if elapsed > timeout:
+                timed_out = True
+                _kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            time.sleep(0.5)
+
+        if not killed and not timed_out:
+            returncode = proc.returncode if proc.returncode is not None else 0
+        else:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            returncode = 137 if killed else 124
+    except Exception as e:
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"\n[Host Async Error] 監控程序異常: {e}\n")
+        except Exception:
+            pass
+    finally:
+        elapsed = round(time.time() - start_ts, 2)
+        if timed_out or killed:
+            try:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    if timed_out:
+                        f.write(f"\n[Host Async] 任務執行逾時 ({timeout}s)，已終止行程樹。\n")
+                    elif killed:
+                        f.write(f"\n[Host Async] 任務已依指令終止 (Killed)。耗時: {elapsed}s\n")
+            except Exception:
+                pass
+        # Redact secret values persisted in log file on completion
+        if log_path.exists():
+            try:
+                raw = log_path.read_text(encoding="utf-8", errors="replace")
+                clean = _redact_secrets(raw, extra_env_file=extra_env_file)
+                if clean != raw:
+                    log_path.write_text(clean, encoding="utf-8")
+            except Exception:
+                pass
+
+        summary = _tail_redacted_log(log_path, n_lines=25, extra_env_file=extra_env_file)
+        with _HOST_JOBS_LOCK:
+            job = _HOST_JOBS.get(job_id)
+            if job:
+                if killed:
+                    job["status"] = "KILLED"
+                elif timed_out:
+                    job["status"] = "TIMEOUT"
+                else:
+                    job["status"] = "COMPLETED" if returncode == 0 else "FAILED"
+                job["exit_code"] = returncode
+                job["elapsed_seconds"] = elapsed
+                job["summary_log"] = summary
+                job["completed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def start_async_host_tool(
+    tool: str,
+    args: Optional[list[str]] = None,
+    cwd: str = "",
+    timeout: Optional[int] = None,
+    job_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Start an allowlisted Windows host tool in the background and return immediately."""
+    registry = _get_registry()
+    canon = _resolve_canonical_name(tool, registry)
+    if not canon:
+        allowed = ", ".join(sorted(registry.keys()))
+        return {
+            "status": "error",
+            "output": (
+                f"[Host Security] 工具 '{tool}' 不在主機白名單內。\n"
+                f"允許的主機工具: [{allowed}]"
+            ),
+            "exit_code": -1,
+        }
+
+    meta = registry[canon]
+    exe_path = _find_executable(meta)
+    if not exe_path:
+        return {
+            "status": "error",
+            "output": f"[Host] 在 Windows 主機上找不到 '{canon}' 執行檔。",
+            "exit_code": -1,
+        }
+
+    cwd_path, cwd_err = _resolve_safe_cwd(cwd)
+    if cwd_err:
+        return {"status": "error", "output": cwd_err, "exit_code": -1}
+
+    safe_args: list[str] = []
+    if args is not None:
+        if not isinstance(args, list):
+            return {
+                "status": "error",
+                "output": "[Host Parameter Error] args 必須是字串陣列 (list[str])。",
+                "exit_code": -1,
+            }
+        safe_args = [str(a) for a in args]
+
+    if canon == "qa-vision":
+        arg_err = _validate_qa_vision_args(safe_args, cwd_path)
+        if arg_err:
+            return {"status": "error", "output": arg_err, "exit_code": -1}
+
+    is_script = bool(meta.get("script"))
+    extra_env_file = Path(exe_path).resolve().parent / ".env" if is_script else None
+    cmd_argv = [_get_bridge_python(), exe_path, *safe_args] if is_script else [exe_path, *safe_args]
+
+    default_to = max(DEFAULT_ASYNC_HOST_TIMEOUT_SEC, int(meta.get("default_timeout", DEFAULT_HOST_TIMEOUT_SEC)))
+    try:
+        effective_timeout = max(1, min(int(timeout if timeout is not None else default_to), MAX_HOST_TIMEOUT_SEC))
+    except Exception:
+        effective_timeout = default_to
+
+    job_id = f"host_{uuid.uuid4().hex[:8]}"
+    name = (job_name or "").strip() or f"{canon}_{job_id[-4:]}"
+    _HOST_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = _HOST_LOG_DIR / f"{job_id}.log"
+
+    banner = (
+        f"[Host Async Job: {job_id} | Tool: {canon} | Name: {name}]\n"
+        f"Executable: {exe_path}\n"
+        f"CWD: {cwd_path}\n"
+        f"Args: {safe_args}\n"
+        f"Started at: {time.strftime('%Y-%m-%d %H:%M:%S')} | Timeout: {effective_timeout}s\n"
+        f"{'-' * 50}\n"
+    )
+    log_path.write_text(banner, encoding="utf-8")
+
+    child_env = _build_child_env()
+    try:
+        log_fp = open(log_path, "a", encoding="utf-8", errors="replace")
+        try:
+            proc = subprocess.Popen(
+                cmd_argv,
+                cwd=str(cwd_path),
+                env=child_env,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            log_fp.close()
+    except Exception as e:
+        return {
+            "status": "error",
+            "output": f"[Host] 啟動背景任務 {canon} 失敗: {_redact_secrets(str(e), extra_env_file=extra_env_file)}",
+            "exit_code": -1,
+        }
+
+    with _HOST_JOBS_LOCK:
+        _HOST_JOBS[job_id] = {
+            "job_id": job_id,
+            "job_name": name,
+            "host_tool": canon,
+            "pid": proc.pid,
+            "proc": proc,
+            "status": "RUNNING",
+            "exit_code": None,
+            "log_file": str(log_path),
+            "extra_env_file": extra_env_file,
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "start_timestamp": time.time(),
+            "elapsed_seconds": 0.0,
+            "timeout": effective_timeout,
+        }
+
+    t = threading.Thread(
+        target=_host_job_supervisor,
+        args=(job_id, proc, log_path, effective_timeout, extra_env_file),
+        daemon=True,
+    )
+    t.start()
+
+    return {
+        "status": "success",
+        "job_id": job_id,
+        "job_name": name,
+        "job_status": "RUNNING",
+        "host_tool": canon,
+        "pid": proc.pid,
+        "log_file": str(log_path),
+        "timeout": effective_timeout,
+        "output": (
+            f"已在 Windows 主機背景啟動 {canon} [job_id: {job_id}, PID: {proc.pid}, Timeout: {effective_timeout}s]。\n"
+            f"請使用 poll_job_status(job_id='{job_id}') 查詢進度與輸出；如需中止請呼叫 kill_job(job_id='{job_id}')。"
+        ),
+        "exit_code": 0,
+    }
+
+
+def poll_host_job(job_id: str) -> dict[str, Any]:
+    with _HOST_JOBS_LOCK:
+        job = _HOST_JOBS.get(job_id)
+    if not job:
+        return {
+            "status": "not_found",
+            "output": f"找不到主機背景任務 ID: {job_id}",
+            "exit_code": -1,
+        }
+
+    if job["status"] == "RUNNING":
+        elapsed = round(time.time() - job["start_timestamp"], 1)
+    else:
+        elapsed = job.get("elapsed_seconds", 0.0)
+    if elapsed >= 60:
+        m, s = divmod(int(elapsed), 60)
+        elapsed_str = f"{m}m {s}s ({elapsed}s)"
+    else:
+        elapsed_str = f"{elapsed}s"
+
+    tail = _tail_redacted_log(
+        Path(job["log_file"]),
+        n_lines=30,
+        extra_env_file=job.get("extra_env_file"),
+    )
+    return {
+        "status": "success",
+        "job_id": job_id,
+        "job_name": job["job_name"],
+        "host_tool": job["host_tool"],
+        "job_status": job["status"],
+        "pid": job["pid"],
+        "exit_code": 0,
+        "job_exit_code": job.get("exit_code"),
+        "elapsed_seconds": elapsed,
+        "elapsed_time": elapsed_str,
+        "summary_log": tail,
+        "output": (
+            f"主機任務 [{job['host_tool']}] 狀態: {job['status']} | 已耗時: {elapsed_str} (PID: {job['pid']})\n"
+            f"最新輸出日誌:\n{tail or '(尚無輸出)'}"
+        ),
+    }
+
+
+def stop_host_job(job_id: str) -> dict[str, Any]:
+    with _HOST_JOBS_LOCK:
+        job = _HOST_JOBS.get(job_id)
+    if not job:
+        return {
+            "status": "not_found",
+            "output": f"找不到主機背景任務 ID: {job_id}",
+            "exit_code": -1,
+        }
+    if job["status"] != "RUNNING":
+        return {
+            "status": "already_terminated",
+            "job_id": job_id,
+            "job_status": job["status"],
+            "output": f"主機任務 {job_id} 目前狀態為 {job['status']}，無需終止。",
+            "exit_code": 0,
+        }
+
+    with _HOST_JOBS_LOCK:
+        job["status"] = "KILLED"
+    proc: subprocess.Popen = job["proc"]
+    _kill_process_tree(proc.pid)
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    elapsed = round(time.time() - job["start_timestamp"], 1)
+    with _HOST_JOBS_LOCK:
+        job["elapsed_seconds"] = elapsed
+        job["exit_code"] = 137
+        job["completed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "status": "success",
+        "job_id": job_id,
+        "job_name": job["job_name"],
+        "host_tool": job["host_tool"],
+        "job_status": "KILLED",
+        "elapsed_seconds": elapsed,
+        "output": f"已終止 Windows 主機背景任務 [ID: {job_id}, Tool: {job['host_tool']}]，耗時: {elapsed}s。",
+        "exit_code": 0,
+    }
+
+
+def list_host_jobs(limit: int = 10) -> list[dict[str, Any]]:
+    with _HOST_JOBS_LOCK:
+        items = list(_HOST_JOBS.values())
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    for j in reversed(items[-limit:]):
+        el = round(now - j["start_timestamp"], 1) if j["status"] == "RUNNING" else j.get("elapsed_seconds", 0.0)
+        m, s = divmod(int(el), 60)
+        el_str = f"{m}m {s}s" if el >= 60 else f"{el}s"
+        out.append(
+            {
+                "job_id": j["job_id"],
+                "job_name": j["job_name"],
+                "host_tool": j["host_tool"],
+                "status": j["status"],
+                "elapsed_time": el_str,
+                "started_at": j.get("started_at"),
+                "exit_code": j.get("exit_code"),
+            }
+        )
+    return out

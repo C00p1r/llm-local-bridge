@@ -181,15 +181,34 @@ def register_core_handlers():
 
     @register_tool("poll_job_status")
     async def _handle_poll_job_status(params: Dict[str, Any]):
-        job_id = params.get("job_id", "")
+        job_id = str(params.get("job_id", ""))
+        if job_id.startswith("host_"):
+            import host_tools
+            return host_tools.poll_host_job(job_id)
         return job_manager.poll_job(job_id)
 
     @register_tool("kill_job")
     async def _handle_kill_job(params: Dict[str, Any]):
-        job_id = params.get("job_id", "")
+        job_id = str(params.get("job_id", ""))
+        if job_id.startswith("host_"):
+            import host_tools
+            return host_tools.stop_host_job(job_id)
         return job_manager.stop_async_job(job_id)
 
     @register_tool("list_jobs")
     async def _handle_list_jobs(params: Dict[str, Any]):
-        limit = params.get("limit", 10)
-        return job_manager.list_async_jobs(limit=limit)
+        import host_tools
+        limit = int(params.get("limit", 10))
+        res = job_manager.list_async_jobs(limit=limit)
+        host_jobs = host_tools.list_host_jobs(limit=limit)
+        if host_jobs:
+            lines = [str(res.get("output", "")), f"\nWindows 主機背景任務 ({len(host_jobs)} 項):"]
+            for s in host_jobs:
+                lines.append(
+                    f"- [{s['status']}] ID: {s['job_id']} | 工具: {s['host_tool']} | 名稱: {s['job_name']} | 耗時: {s['elapsed_time']} | 啟動時間: {s['started_at']}"
+                )
+            res = dict(res)
+            res["host_jobs"] = host_jobs
+            res["total_jobs"] = int(res.get("total_jobs", 0)) + len(host_jobs)
+            res["output"] = "\n".join(lines).strip()
+        return res

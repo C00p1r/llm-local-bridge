@@ -14,5 +14,6 @@ __pycache__/*
 
 .bridge_logs/
 .bridge/
+.bridge_host_logs/
 .mcp_oauth_state.json
 

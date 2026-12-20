@@ -1,13 +1,13 @@
 # LLM Local Bridge — MCP Connector 設定指南（Gemini Web）
 
-本專案已提供完整的 **MCP Server** 轉接層（`mcp_server.py` + `mcp_auth.py`），直接重用既有的工具處理函式並補上 `git_fetch`、`list_host_tools`、`run_host_tool`、`read_image`（共 **34 個 MCP 工具**），無需修改既有的 `server.py` 與 Tampermonkey 腳本。
+本專案已提供完整的 **MCP Server** 轉接層（`mcp_server.py` + `mcp_auth.py`），直接重用既有的工具處理函式並補上 `git_fetch`、`list_host_tools`、`run_host_tool`、`run_host_tool_async`、`read_image`（共 **35 個 MCP 工具**），無需修改既有的 `server.py` 與 Tampermonkey 腳本。
 
-## 提供的工具總覽（34 個）
+## 提供的工具總覽（35 個）
 
 | 類別 | 工具 |
 | :--- | :--- |
 | **Bash / 腳本 / 背景任務（Docker Linux 斷網沙盒）** | `execute_command`, `run_script`, `execute_async`, `poll_job_status`, `kill_job`, `list_jobs` |
-| **Windows 主機白名單工具（Host 直跑）** | `list_host_tools`, `run_host_tool`（支援 `gflow`、`youtube-uploader`、`ffmpeg`、`ffprobe`、`qa-vision`，可透過 `HOST_EXTRA_TOOLS` 擴充） |
+| **Windows 主機白名單工具（Host 直跑）** | `list_host_tools`, `run_host_tool`（短指令）, `run_host_tool_async`（長任務，回傳 `host_*` job_id 搭配 `poll_job_status` / `kill_job` 查詢與中止） |
 | **檔案讀寫、圖片檢視與修補** | `file_read`, `read_image`（回傳 `ImageContent` + 15 分鐘臨時預覽 URL `/img/<token>` + 亮度／對比統計）, `file_write`, `file_replace`, `patch_and_test` |
 | **搜尋與程式碼導航** | `list_dir`, `get_outline`, `grep_code`, `search_codebase`, `find_definition`, `find_references` |
 | **Git / GitHub** | `git_clone`, `git_fetch`, `git_pull`, `git_push`, `git_diff`, `git_status`, `git_log`, `git_blame`, `git_branch`, `git_checkout`, `git_clean` |
